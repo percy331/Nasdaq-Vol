@@ -227,44 +227,6 @@ def fmt_dollars(x):
     return f"{x / 1e9:+.2f} Md$" if abs(x) >= 1e9 else f"{x / 1e6:+.0f} M$"
 
 
-def calculer_gamma(ndx):
-    """Analyse GEX des options et conversion des niveaux en points NDX."""
-    sym = config.SYMBOLE_OPTIONS
-    res = {"options": data.charger_options(sym, config.ECHEANCES_JOURS_MAX),
-           "sous_jacent": None, "analyse": None, "erreur": ""}
-    if res["options"].contrats is None:
-        res["erreur"] = res["options"].message
-        return res
-    if sym != "^NDX":
-        res["sous_jacent"] = data.charger(sym, "1mo", sym)
-        serie = res["sous_jacent"].serie
-    else:
-        serie = ndx
-    if serie is None:
-        res["erreur"] = f"Cours de {sym} indisponible : GEX non calculé."
-        return res
-    communs = ndx.index.intersection(serie.index)
-    if communs.empty:
-        res["erreur"] = f"Aucune séance commune entre le NDX et {sym}."
-        return res
-    spot = float(serie.iloc[-1])
-    a = gamma.analyser(res["options"].contrats, spot, data.maintenant_marche())
-    if a is None:
-        res["erreur"] = "Aucun contrat d'options exploitable."
-        return res
-    a["spot"] = spot
-    a["ratio"] = float(ndx[communs[-1]] / serie[communs[-1]])  # strike -> points NDX
-    a["regime"] = 1 if a["total"] >= 0 else -1
-    res["analyse"] = a
-    return res
-
-
-def niveaux_gamma(a):
-    """Niveaux clés disponibles, du plus haut au plus bas : [(clé, prix sous-jacent)]."""
-    cles = ("call_wall", "zero_gamma", "spot", "put_wall")
-    return sorted(((k, a[k]) for k in cles if a[k] is not None), key=lambda x: -x[1])
-
-
 def ligne_regime(a):
     ligne = Text()
     ligne.append("Régime : ", style="bold")
@@ -281,7 +243,7 @@ def tableau_niveaux(a):
     t.add_column(justify="right")
     t.add_column(justify="right", style="dim")
     t.add_column(justify="right")
-    for cle, prix in niveaux_gamma(a):
+    for cle, prix in gamma.niveaux_cles(a):
         ecart = "" if cle == "spot" else f"{(prix / a['spot'] - 1) * 100:+.1f} %"
         style = "bold" if cle == "spot" else ""
         t.add_row(f"{NOMS_NIVEAUX[cle]} ({MARQUES[cle]})", Text(f"{prix * a['ratio']:,.0f}", style=style),
@@ -294,7 +256,7 @@ def tableau_niveaux(a):
 def regle_gamma(a, place):
     """Axe des prix coloré selon le signe du GEX, avec les niveaux clés."""
     largeur = max(10, min(40, place - 16))
-    prix = [v for _, v in niveaux_gamma(a)]
+    prix = [v for _, v in gamma.niveaux_cles(a)]
     bas, haut = min(prix) * 0.99, max(prix) * 1.01
     pas = (haut - bas) / largeur
     cases = [("━", COULEURS_REGIME[gamma.signe_gex(a["courbe"], bas + (i + 0.5) * pas)])
@@ -334,7 +296,7 @@ def section_gamma(g, place):
 
 def graphe_profil(a, largeur_barre):
     """GEX par strike : puts à gauche (rouge), calls à droite (vert), net à droite."""
-    cles = [v for _, v in niveaux_gamma(a)]
+    cles = [v for _, v in gamma.niveaux_cles(a)]
     spot = a["spot"]
     bas = min([spot * (1 - config.PLAGE_PROFIL)] + cles) * 0.995
     haut = max([spot * (1 + config.PLAGE_PROFIL)] + cles) * 1.005
@@ -486,7 +448,7 @@ def construire(fenetre, intervalle, largeur):
         return erreur(f"Erreur de calcul : {e}")
 
     try:
-        g = calculer_gamma(ndx_d.serie)
+        g = gamma.calculer_nasdaq(ndx_d.serie)
     except Exception as e:
         g = {"analyse": None, "erreur": f"GEX non calculé ({e})."}
 
@@ -512,7 +474,7 @@ def construire_gex(fenetre, intervalle, largeur):
         return Panel(Group(*lignes_statut(ndx_d), *pied(intervalle, False)),
                      title=titre_panneau, border_style="red", padding=(0, 2))
     try:
-        g = calculer_gamma(ndx_d.serie)
+        g = gamma.calculer_nasdaq(ndx_d.serie)
     except Exception as e:
         g = {"options": None, "sous_jacent": None, "analyse": None,
              "erreur": f"GEX non calculé ({e})."}

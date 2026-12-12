@@ -3,7 +3,8 @@
 Hypothèse usuelle, simplificatrice : les teneurs de marché sont acheteurs des calls
 et vendeurs des puts détenus par le public. GEX > 0 : en se couvrant, ils amortissent
 les mouvements du marché ; GEX < 0 : ils les amplifient.
-Fonctions pures, indépendantes de l'affichage.
+Fonctions de calcul pures, plus calculer_nasdaq() qui charge les données ;
+rien ici ne dépend de l'affichage (terminal ou web).
 """
 from __future__ import annotations
 
@@ -11,6 +12,7 @@ import numpy as np
 import pandas as pd
 
 import config
+import data
 
 MULTIPLICATEUR = 100                  # actions (ou indice x 100) par contrat
 SECONDES_AN = 365 * 24 * 3600
@@ -106,6 +108,18 @@ def signe_gex(courbe, prix):
     return int(np.sign(np.interp(prix, courbe.index.to_numpy(), courbe.to_numpy())))
 
 
+def zones(courbe, bas, haut):
+    """Intervalles de prix de même signe du GEX total : [(début, fin, +1 ou -1)]."""
+    x, y = courbe.index.to_numpy(), courbe.to_numpy()
+    bornes = [bas]
+    for i in np.where(np.sign(y[:-1]) * np.sign(y[1:]) < 0)[0]:
+        racine = x[i] - y[i] * (x[i + 1] - x[i]) / (y[i + 1] - y[i])
+        if bas < racine < haut:
+            bornes.append(float(racine))
+    bornes.append(haut)
+    return [(d, f, signe_gex(courbe, (d + f) / 2)) for d, f in zip(bornes, bornes[1:])]
+
+
 def regrouper(p, bas, haut, lignes_max=24):
     """Profil par tranches de strikes de pas « rond » entre bas et haut (affichage)."""
     brut = (haut - bas) / lignes_max
@@ -116,3 +130,44 @@ def regrouper(p, bas, haut, lignes_max=24):
         return q, pas
     tranches = (np.round(q.index.to_numpy() / pas) * pas).round(6)
     return q.groupby(tranches).sum().sort_index(ascending=False), pas
+
+
+# --- Chargement et analyse pour le Nasdaq-100 ---
+
+def calculer_nasdaq(ndx, jours_max=None):
+    """Analyse GEX des options et conversion des niveaux en points NDX."""
+    sym = config.SYMBOLE_OPTIONS
+    jours_max = config.ECHEANCES_JOURS_MAX if jours_max is None else jours_max
+    res = {"options": data.charger_options(sym, jours_max),
+           "sous_jacent": None, "analyse": None, "erreur": ""}
+    if res["options"].contrats is None:
+        res["erreur"] = res["options"].message
+        return res
+    if sym != "^NDX":
+        res["sous_jacent"] = data.charger(sym, "1mo", sym)
+        serie = res["sous_jacent"].serie
+    else:
+        serie = ndx
+    if serie is None:
+        res["erreur"] = f"Cours de {sym} indisponible : GEX non calculé."
+        return res
+    communs = ndx.index.intersection(serie.index)
+    if communs.empty:
+        res["erreur"] = f"Aucune séance commune entre le NDX et {sym}."
+        return res
+    spot = float(serie.iloc[-1])
+    a = analyser(res["options"].contrats, spot, data.maintenant_marche())
+    if a is None:
+        res["erreur"] = "Aucun contrat d'options exploitable."
+        return res
+    a["spot"] = spot
+    a["ratio"] = float(ndx[communs[-1]] / serie[communs[-1]])  # strike -> points NDX
+    a["regime"] = 1 if a["total"] >= 0 else -1
+    res["analyse"] = a
+    return res
+
+
+def niveaux_cles(a):
+    """Niveaux clés disponibles, du plus haut au plus bas : [(clé, prix sous-jacent)]."""
+    cles = ("call_wall", "zero_gamma", "spot", "put_wall")
+    return sorted(((k, a[k]) for k in cles if a[k] is not None), key=lambda x: -x[1])

@@ -1,8 +1,9 @@
 """Tableau de bord Nasdaq-100 / VXN dans le terminal (rich).
 
-Mêmes données et mêmes indicateurs que la version web (web.py) :
+Mêmes données et mêmes indicateurs que la version web (web.py), plus le GEX :
     python app.py                      # rafraîchissement automatique
     python app.py --fenetre 30         # fenêtre de la vol. réalisée
+    python app.py --gex                # profil gamma (GEX) détaillé par strike
     python app.py --une-fois           # affiche une fois et quitte
 """
 from __future__ import annotations
@@ -24,15 +25,22 @@ from rich.text import Text
 
 import config
 import data
+import gamma
 import volatility as volat
 
 BARRES = "▁▂▃▄▅▆▇█"
 SEANCES_GRAPHE = 30
 LARGEUR_DEUX_COLONNES = 110  # en dessous : sections empilées
+LARGEUR_DEUX_COLONNES_GEX = 135
+LARGEUR_GAUCHE_GEX = 58
 
 COULEURS_NIVEAU = {"Faible": "green", "Normale": "cyan", "Élevée": "yellow", "Tendue": "red"}
 PASTILLES = {"ok": ("●", "green"), "perime": ("●", "yellow"), "indisponible": ("○", "bright_black")}
 FLECHES = {"En hausse": ("↑", "red"), "En baisse": ("↓", "green"), "Stable": ("→", "cyan")}
+COULEURS_REGIME = {1: "green", -1: "red", 0: "white"}
+MARQUES = {"put_wall": "P", "zero_gamma": "0", "call_wall": "C", "spot": "●"}
+NOMS_NIVEAUX = {"call_wall": "Call wall", "zero_gamma": "Zéro gamma", "spot": "Cours",
+                "put_wall": "Put wall"}
 # Mêmes horizons que volatility.HORIZONS, avec des libellés courts.
 HORIZONS_COURTS = {"Aujourd'hui": 0, "Il y a 1 sem.": 5, "Il y a 1 mois": 21, "Il y a 3 mois": 63}
 
@@ -213,6 +221,189 @@ def section_graphes(ind):
     return lignes
 
 
+# --- Gamma (GEX) ---
+
+def fmt_dollars(x):
+    return f"{x / 1e9:+.2f} Md$" if abs(x) >= 1e9 else f"{x / 1e6:+.0f} M$"
+
+
+def calculer_gamma(ndx):
+    """Analyse GEX des options et conversion des niveaux en points NDX."""
+    sym = config.SYMBOLE_OPTIONS
+    res = {"options": data.charger_options(sym, config.ECHEANCES_JOURS_MAX),
+           "sous_jacent": None, "analyse": None, "erreur": ""}
+    if res["options"].contrats is None:
+        res["erreur"] = res["options"].message
+        return res
+    if sym != "^NDX":
+        res["sous_jacent"] = data.charger(sym, "1mo", sym)
+        serie = res["sous_jacent"].serie
+    else:
+        serie = ndx
+    if serie is None:
+        res["erreur"] = f"Cours de {sym} indisponible : GEX non calculé."
+        return res
+    communs = ndx.index.intersection(serie.index)
+    if communs.empty:
+        res["erreur"] = f"Aucune séance commune entre le NDX et {sym}."
+        return res
+    spot = float(serie.iloc[-1])
+    a = gamma.analyser(res["options"].contrats, spot, data.maintenant_marche())
+    if a is None:
+        res["erreur"] = "Aucun contrat d'options exploitable."
+        return res
+    a["spot"] = spot
+    a["ratio"] = float(ndx[communs[-1]] / serie[communs[-1]])  # strike -> points NDX
+    a["regime"] = 1 if a["total"] >= 0 else -1
+    res["analyse"] = a
+    return res
+
+
+def niveaux_gamma(a):
+    """Niveaux clés disponibles, du plus haut au plus bas : [(clé, prix sous-jacent)]."""
+    cles = ("call_wall", "zero_gamma", "spot", "put_wall")
+    return sorted(((k, a[k]) for k in cles if a[k] is not None), key=lambda x: -x[1])
+
+
+def ligne_regime(a):
+    ligne = Text()
+    ligne.append("Régime : ", style="bold")
+    regime = "gamma positif" if a["regime"] > 0 else "gamma négatif"
+    ligne.append(f"● {regime}", style=f"bold {COULEURS_REGIME[a['regime']]}")
+    ligne.append(f" · GEX {fmt_dollars(a['total'])} par 1 %", style="dim")
+    return ligne
+
+
+def tableau_niveaux(a):
+    sym = config.SYMBOLE_OPTIONS
+    t = Table.grid(padding=(0, 2))
+    t.add_column(style="bold")
+    t.add_column(justify="right")
+    t.add_column(justify="right", style="dim")
+    t.add_column(justify="right")
+    for cle, prix in niveaux_gamma(a):
+        ecart = "" if cle == "spot" else f"{(prix / a['spot'] - 1) * 100:+.1f} %"
+        style = "bold" if cle == "spot" else ""
+        t.add_row(f"{NOMS_NIVEAUX[cle]} ({MARQUES[cle]})", Text(f"{prix * a['ratio']:,.0f}", style=style),
+                  f"{sym} {prix:,.2f}", ecart)
+    if a["zero_gamma"] is None:
+        t.add_row("Zéro gamma", "—", "", Text(f"aucun à ±{config.AMPLITUDE_ZERO_GAMMA:.0%}", style="dim"))
+    return t
+
+
+def regle_gamma(a, place):
+    """Axe des prix coloré selon le signe du GEX, avec les niveaux clés."""
+    largeur = max(10, min(40, place - 16))
+    prix = [v for _, v in niveaux_gamma(a)]
+    bas, haut = min(prix) * 0.99, max(prix) * 1.01
+    pas = (haut - bas) / largeur
+    cases = [("━", COULEURS_REGIME[gamma.signe_gex(a["courbe"], bas + (i + 0.5) * pas)])
+             for i in range(largeur)]
+    for cle in ("put_wall", "call_wall", "zero_gamma", "spot"):  # le cours reste visible
+        if a[cle] is not None:
+            i = min(largeur - 1, int((a[cle] - bas) / pas))
+            cases[i] = (MARQUES[cle], "bold white")
+    ligne = Text(f"{bas * a['ratio']:,.0f} ", style="dim")
+    for car, style in cases:
+        ligne.append(car, style=style)
+    ligne.append(f" {haut * a['ratio']:,.0f}", style="dim")
+    return ligne
+
+
+def lecture_gamma(a):
+    if a["regime"] > 0:
+        texte = ("Gamma positif : en se couvrant, les teneurs de marché amortissent "
+                 "les mouvements (marché plutôt contenu).")
+    else:
+        texte = ("Gamma négatif : en se couvrant, les teneurs de marché amplifient "
+                 "les mouvements (marché plus nerveux).")
+    return Text(texte + " Rouge : zone de gamma négatif, vert : positif.", style="dim")
+
+
+def section_gamma(g, place):
+    sym = config.SYMBOLE_OPTIONS
+    lignes = [titre(f"Zones de gamma · GEX {sym}, échéances ≤ {config.ECHEANCES_JOURS_MAX} j")]
+    a = g["analyse"]
+    if a is None:
+        lignes.append(Text(g["erreur"], style="bright_black"))
+        return lignes
+    lignes += [ligne_regime(a), tableau_niveaux(a), regle_gamma(a, place), lecture_gamma(a),
+               Text("Profil détaillé par strike : python app.py --gex", style="dim")]
+    return lignes
+
+
+def graphe_profil(a, largeur_barre):
+    """GEX par strike : puts à gauche (rouge), calls à droite (vert), net à droite."""
+    cles = [v for _, v in niveaux_gamma(a)]
+    spot = a["spot"]
+    bas = min([spot * (1 - config.PLAGE_PROFIL)] + cles) * 0.995
+    haut = max([spot * (1 + config.PLAGE_PROFIL)] + cles) * 1.005
+    reg, pas = gamma.regrouper(a["profil"], bas, haut)
+    if reg.empty:
+        return [Text("Aucun strike dans la plage affichée.", style="bright_black")]
+    echelle = max(reg["call"].max(), -reg["put"].min()) or 1
+    sym = config.SYMBOLE_OPTIONS
+
+    def barre(valeur):
+        n = round(abs(valeur) / echelle * largeur_barre)
+        return "█" * n if n else ("·" if valeur else "")
+
+    t = Table(box=None, padding=(0, 1), show_edge=False, pad_edge=False, header_style="bold")
+    t.add_column("NDX", justify="right")
+    t.add_column(sym, justify="right", style="dim")
+    t.add_column("puts", justify="right", style="red", no_wrap=True, width=largeur_barre)
+    t.add_column("", width=1, style="dim")
+    t.add_column("calls", justify="left", style="green", no_wrap=True, width=largeur_barre)
+    t.add_column("net", justify="right")
+    t.add_column("")
+    for tranche, ligne in reg.iterrows():
+        marques = [NOMS_NIVEAUX[k].lower() for k in ("call_wall", "zero_gamma", "spot", "put_wall")
+                   if a[k] is not None and abs(a[k] - tranche) <= pas / 2]
+        style = "bold" if abs(spot - tranche) <= pas / 2 else ""
+        net = ligne["net"]
+        t.add_row(
+            Text(f"{tranche * a['ratio']:,.0f}", style=style), f"{tranche:g}",
+            barre(ligne["put"]), "│", barre(ligne["call"]),
+            Text(fmt_dollars(net).replace(" ", ""), style="green" if net >= 0 else "red"),
+            Text(("◄ " + ", ".join(marques)) if marques else "", style="bold"),
+        )
+    return [titre(f"GEX par strike (tranches de {pas:g} {sym}, $ par 1 %)"), t]
+
+
+def statut_options(g):
+    o = g["options"]
+    symbole, couleur = PASTILLES[o.statut]
+    ligne = Text()
+    ligne.append(f"{symbole} ", style=couleur)
+    ligne.append(f"Options {o.symbole}", style="bold")
+    if o.contrats is None:
+        ligne.append(f" : {o.message}", style="red")
+        return [ligne]
+    heure = o.recuperee_le.astimezone(ZoneInfo(config.FUSEAU_AFFICHAGE))
+    a = g["analyse"]
+    detail = f" · {len(o.echeances)} échéances"
+    if o.echeances:
+        detail += f" ({o.echeances[0][8:]}/{o.echeances[0][5:7]} → {o.echeances[-1][8:]}/{o.echeances[-1][5:7]})"
+    if a:
+        detail += f" · {a['n_contrats']:,} contrats retenus · OI {a['oi_total']:,.0f}"
+    ligne.append(detail + f" · récupérées à {heure:%H:%M %Z}", style="dim")
+    lignes = [ligne]
+    if o.message:
+        lignes.append(Padding(Text(f"⚠ {o.message}", style="yellow"), (0, 0, 0, 2)))
+    return lignes
+
+
+def methode_gamma():
+    return Text(
+        "\nGEX : montant que les teneurs de marché doivent acheter ou vendre pour rester couverts "
+        "si le sous-jacent bouge de 1 %. Estimation : open interest de la veille (publié une fois "
+        "par jour), volatilités implicites Yahoo, gamma de Black-Scholes ; hypothèse : teneurs de "
+        f"marché acheteurs des calls et vendeurs des puts. {config.SYMBOLE_OPTIONS} seul "
+        "(options NDX et NQ non incluses) : un ordre de grandeur, pas une mesure exacte.",
+        style="dim",
+    )
+
+
 # --- Assemblage ---
 
 def calculer(ndx_d, vxn_d, fenetre):
@@ -244,20 +435,36 @@ def calculer(ndx_d, vxn_d, fenetre):
     }
 
 
-def pied(intervalle):
+def pied(intervalle, legende=True):
     maintenant = datetime.now(ZoneInfo(config.FUSEAU_AFFICHAGE))
-    return [
+    lignes = [
         Text(
-            "\nVXN : volatilité implicite des options, ~30 j, annualisée. Réalisée : écart-type "
-            "des rendements log journaliers, × √252. ATR : amplitude moyenne (Wilder), en points.",
-            style="dim",
-        ),
-        Text(
-            f"Màj {maintenant:%H:%M:%S} · affichage toutes les {intervalle}s · "
-            f"données en cache {config.TTL_CACHE_S}s · Ctrl+C pour quitter",
+            f"Màj {maintenant:%H:%M:%S} · affichage toutes les {intervalle}s · données en cache "
+            f"{config.TTL_CACHE_S}s (options {config.TTL_CACHE_OPTIONS_S // 60} min) · "
+            "Ctrl+C pour quitter",
             style="dim",
         ),
     ]
+    if legende:
+        lignes.insert(0, Text(
+            "\nVXN : volatilité implicite des options, ~30 j, annualisée. Réalisée : écart-type "
+            "des rendements log journaliers, × √252. ATR : amplitude moyenne (Wilder), en points.",
+            style="dim",
+        ))
+    return lignes
+
+
+def disposer(gauche, droite, deux_colonnes, largeur_gauche=None):
+    if not deux_colonnes:
+        return Group(*gauche, *droite)
+    corps = Table.grid(expand=True, padding=(0, 4))
+    if largeur_gauche:
+        corps.add_column(width=largeur_gauche)
+    else:
+        corps.add_column(ratio=1)
+    corps.add_column(ratio=1)
+    corps.add_row(Group(*gauche), Group(*droite))
+    return corps
 
 
 def construire(fenetre, intervalle, largeur):
@@ -278,20 +485,71 @@ def construire(fenetre, intervalle, largeur):
     except Exception as e:
         return erreur(f"Erreur de calcul : {e}")
 
-    gauche = section_indicateurs(ind) + section_direction(ind)
-    droite = section_implicite_realisee(ind) + section_evolution(ind) + section_graphes(ind)
-    if largeur >= LARGEUR_DEUX_COLONNES:
-        corps = Table.grid(expand=True, padding=(0, 4))
-        corps.add_column(ratio=1)
-        corps.add_column(ratio=1)
-        corps.add_row(Group(*gauche), Group(*droite))
-    else:
-        corps = Group(*gauche, *droite)
+    try:
+        g = calculer_gamma(ndx_d.serie)
+    except Exception as e:
+        g = {"analyse": None, "erreur": f"GEX non calculé ({e})."}
+
+    gauche = section_indicateurs(ind) + section_direction(ind) + section_implicite_realisee(ind)
+    deux_colonnes = largeur >= LARGEUR_DEUX_COLONNES
+    place = (largeur - 10) // 2 if deux_colonnes else largeur - 6
+    droite = section_evolution(ind) + section_graphes(ind) + section_gamma(g, place)
+    corps = disposer(gauche, droite, deux_colonnes)
 
     return Panel(
         Group(*statut, Text(""), corps, *pied(intervalle)),
         title="📈 NASDAQ VOLATILITÉ",
         border_style=ind["couleur"],
+        padding=(0, 2),
+    )
+
+
+def construire_gex(fenetre, intervalle, largeur):
+    """Vue détaillée du gamma : niveaux clés, zones et profil par strike."""
+    titre_panneau = "⚡ NASDAQ GAMMA (GEX)"
+    ndx_d = data.charger("^NDX", "1y", "Nasdaq-100")
+    if ndx_d.serie is None:
+        return Panel(Group(*lignes_statut(ndx_d), *pied(intervalle, False)),
+                     title=titre_panneau, border_style="red", padding=(0, 2))
+    try:
+        g = calculer_gamma(ndx_d.serie)
+    except Exception as e:
+        g = {"options": None, "sous_jacent": None, "analyse": None,
+             "erreur": f"GEX non calculé ({e})."}
+    statut = lignes_statut(ndx_d)
+    if g.get("sous_jacent") is not None:
+        statut += lignes_statut(g["sous_jacent"])
+    if g.get("options") is not None:
+        statut += statut_options(g)
+    source = f"Source : {config.SOURCE}"
+    if not config.TEMPS_REEL:
+        source += " · données différées, non garanties en temps réel"
+    statut.append(Text(source + ".", style="dim"))
+
+    a = g["analyse"]
+    if a is None:
+        options_ko = g.get("options") is not None and g["options"].contrats is None
+        message = "GEX non calculé : aucune valeur n'est inventée." if options_ko else g["erreur"]
+        return Panel(Group(*statut, Text(f"\n{message}", style="bold red"),
+                           *pied(intervalle, False)),
+                     title=titre_panneau, border_style="red", padding=(0, 2))
+
+    deux_colonnes = largeur >= LARGEUR_DEUX_COLONNES_GEX
+    if deux_colonnes:
+        place_gauche, place_droite = LARGEUR_GAUCHE_GEX, largeur - 10 - LARGEUR_GAUCHE_GEX
+    else:
+        place_gauche = place_droite = largeur - 6
+    largeur_barre = max(6, min(25, (place_droite - 52) // 2))
+    gauche = [titre("Niveaux clés (points NDX)"), ligne_regime(a), tableau_niveaux(a), Text(""),
+              regle_gamma(a, place_gauche), lecture_gamma(a)]
+    droite = graphe_profil(a, largeur_barre)
+    # Méthode sous les niveaux en deux colonnes, tout en bas sinon.
+    (gauche if deux_colonnes else droite).append(methode_gamma())
+    return Panel(
+        Group(*statut, disposer(gauche, droite, deux_colonnes, LARGEUR_GAUCHE_GEX),
+              Text(""), *pied(intervalle, False)),
+        title=titre_panneau,
+        border_style=COULEURS_REGIME[a["regime"]],
         padding=(0, 2),
     )
 
@@ -302,6 +560,8 @@ def lire_arguments():
                    help="fenêtre de la volatilité réalisée, en séances (5 à 60, défaut 20)")
     p.add_argument("--intervalle", type=int, default=30,
                    help="rafraîchissement de l'affichage, en secondes (défaut 30)")
+    p.add_argument("--gex", action="store_true",
+                   help="vue gamma détaillée : niveaux clés et GEX par strike")
     p.add_argument("--une-fois", action="store_true", help="affiche une fois puis quitte")
     args = p.parse_args()
     if not 5 <= args.fenetre <= 60:
@@ -316,15 +576,19 @@ def main():
     # Les erreurs de téléchargement sont déjà affichées dans le statut des données.
     logging.getLogger("yfinance").setLevel(logging.CRITICAL)
     console = Console()
+    vue = construire_gex if args.gex else construire
+
+    def ecran():
+        return vue(args.fenetre, args.intervalle, console.width)
+
     try:
         if args.une_fois:
-            console.print(construire(args.fenetre, args.intervalle, console.width))
+            console.print(ecran())
             return
-        with Live(construire(args.fenetre, args.intervalle, console.width),
-                  console=console, refresh_per_second=1) as live:
+        with Live(ecran(), console=console, refresh_per_second=1) as live:
             while True:
                 time.sleep(args.intervalle)
-                live.update(construire(args.fenetre, args.intervalle, console.width))
+                live.update(ecran())
     except KeyboardInterrupt:
         pass
 

@@ -1,0 +1,8 @@
+# Python 3.10 ou plus récent.
+# Versions minimales vérifiées (terminal et page web), testé aussi avec les versions récentes.
+yfinance>=1.0
+pandas>=2.2
+numpy>=2.1
+rich>=13.9
+streamlit>=1.51
+altair>=5.5
